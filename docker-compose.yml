@@ -1,0 +1,15 @@
+services:
+  arbpulse:
+    build: .
+    container_name: arbpulse
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_PATH: /app/data/arbpulse.sqlite
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./data:/app/data

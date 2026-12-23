@@ -190,3 +190,24 @@ export interface FilterState {
   sortDir: 'desc' | 'asc';
   auditCapitalUsdt: number;
 }
+
+export interface ExchangeCredentialMeta {
+  exchangeId: ExchangeId;
+  maskedKey: string;
+  label: string;
+  hasPassphrase: boolean;
+  lastTestOk: boolean | null;
+  lastTestMsg: string | null;
+  lastTestedAt: number | null;
+  realBalanceUsdt: number | null;
+  withdrawWarning: boolean;
+  updatedAt: number;
+}
+
+export interface ServerInfoResponse {
+  persistentVaultConfigured: boolean;
+  sessionSecretConfigured: boolean;
+  publicServerIp: string | null;
+  liveTestSupportedExchanges: ExchangeId[];
+  passphraseExchanges: ExchangeId[];
+}

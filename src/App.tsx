@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Bot, History, Link2, LogOut, Power, TrendingUp } from 'lucide-react';
+import { Activity, BookOpen, Bot, History, Link2, LogOut, Power, TrendingUp } from 'lucide-react';
 import type {
   ArbitrageOpportunity,
   AutoTradeConfig,
+  ExchangeCredentialMeta,
   ExchangeId,
   ExchangeInfo,
   ExecutedTrade,
   FilterState,
   MarketSnapshotResponse,
   QuoteCurrency,
+  ServerInfoResponse,
   TelemetryPoint,
 } from './types/arbitrage';
 import {
@@ -32,14 +34,17 @@ import { OrderBookAuditor } from './components/OrderBookAuditor';
 import { AutoTradeView } from './components/AutoTradeView';
 import { ExchangesView } from './components/ExchangesView';
 import { HistoryView } from './components/HistoryView';
+import { ManualView } from './components/ManualView';
+import { ConnectExchangeModal } from './components/ConnectExchangeModal';
 import { HomeView, type AuthUser } from './components/HomeView';
 
-type NavTab = 'scanner' | 'autotrade' | 'exchanges' | 'history';
+type NavTab = 'scanner' | 'autotrade' | 'exchanges' | 'manual' | 'history';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof TrendingUp }> = [
   { id: 'scanner', label: 'Scanner', icon: TrendingUp },
   { id: 'autotrade', label: 'Auto Trade', icon: Bot },
   { id: 'exchanges', label: 'Corretoras', icon: Link2 },
+  { id: 'manual', label: 'Manual', icon: BookOpen },
   { id: 'history', label: 'Histórico', icon: History },
 ];
 
@@ -69,6 +74,9 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [auditedId, setAuditedId] = useState<string | null>(null);
+  const [connectExchangeId, setConnectExchangeId] = useState<ExchangeId | null>(null);
+  const [credentialsMap, setCredentialsMap] = useState<Partial<Record<ExchangeId, ExchangeCredentialMeta>>>({});
+  const [serverInfo, setServerInfo] = useState<ServerInfoResponse | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [lastBotStatus, setLastBotStatus] = useState<string>('Aguardando ativação do usuário.');
 
@@ -467,6 +475,128 @@ export default function App() {
     showToast(`${updated.name}: ${updated.latencyMs}ms`);
   };
 
+  // Load per-user masked exchange credentials and VPS info after login
+  useEffect(() => {
+    if (!authToken || !authUser) {
+      setCredentialsMap({});
+      setServerInfo(null);
+      return;
+    }
+    let cancelled = false;
+    const headers = { Authorization: `Bearer ${authToken}` };
+
+    void (async () => {
+      try {
+        const [credRes, infoRes] = await Promise.all([
+          fetch('/api/credentials', { headers }),
+          fetch('/api/server/info', { headers }),
+        ]);
+        if (!cancelled && credRes.ok) {
+          const data = (await credRes.json()) as { credentials: ExchangeCredentialMeta[] };
+          const nextMap: Partial<Record<ExchangeId, ExchangeCredentialMeta>> = {};
+          for (const c of data.credentials) nextMap[c.exchangeId] = c;
+          setCredentialsMap(nextMap);
+        }
+        if (!cancelled && infoRes.ok) {
+          const info = (await infoRes.json()) as ServerInfoResponse;
+          setServerInfo(info);
+        }
+      } catch {
+        // Non-fatal on transient reconnect
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authToken, authUser]);
+
+  const handleSaveCredential = useCallback(
+    async (payload: {
+      exchangeId: ExchangeId;
+      apiKey: string;
+      apiSecret: string;
+      passphrase?: string;
+      label?: string;
+    }) => {
+      if (!authToken) return { ok: false, error: 'Sessão expirada. Entre novamente.' };
+      try {
+        const res = await fetch(`/api/credentials/${encodeURIComponent(payload.exchangeId)}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            apiKey: payload.apiKey,
+            apiSecret: payload.apiSecret,
+            passphrase: payload.passphrase,
+            label: payload.label,
+            testNow: true,
+          }),
+        });
+        const data = (await res.json()) as { error?: string; credential?: ExchangeCredentialMeta | null };
+        if (!res.ok) return { ok: false, error: data.error || 'Erro ao salvar chave.' };
+        if (data.credential) {
+          setCredentialsMap((prev) => ({ ...prev, [payload.exchangeId]: data.credential! }));
+          showToast(
+            data.credential.lastTestOk === false
+              ? `Chave salva (${payload.exchangeId.toUpperCase()} retornou alerta)`
+              : `${payload.exchangeId.toUpperCase()} conectada`
+          );
+        }
+        return { ok: true, credential: data.credential };
+      } catch {
+        return { ok: false, error: 'Falha de conexão com o servidor.' };
+      }
+    },
+    [authToken, showToast]
+  );
+
+  const handleTestCredential = useCallback(
+    async (exchangeId: ExchangeId) => {
+      if (!authToken) return { ok: false, error: 'Sessão expirada. Entre novamente.' };
+      try {
+        const res = await fetch(`/api/credentials/${encodeURIComponent(exchangeId)}/test`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        const data = (await res.json()) as { error?: string; credential?: ExchangeCredentialMeta | null };
+        if (!res.ok) return { ok: false, error: data.error || 'Falha ao testar conexão.' };
+        if (data.credential) {
+          setCredentialsMap((prev) => ({ ...prev, [exchangeId]: data.credential! }));
+        }
+        return { ok: true, credential: data.credential };
+      } catch {
+        return { ok: false, error: 'Falha de conexão com o servidor.' };
+      }
+    },
+    [authToken]
+  );
+
+  const handleDeleteCredential = useCallback(
+    async (exchangeId: ExchangeId) => {
+      if (!authToken) return { ok: false, error: 'Sessão expirada. Entre novamente.' };
+      try {
+        const res = await fetch(`/api/credentials/${encodeURIComponent(exchangeId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        if (!res.ok) return { ok: false, error: 'Não foi possível desconectar.' };
+        setCredentialsMap((prev) => {
+          const next = { ...prev };
+          delete next[exchangeId];
+          return next;
+        });
+        showToast(`${exchangeId.toUpperCase()} desconectada`);
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Falha de conexão com o servidor.' };
+      }
+    },
+    [authToken, showToast]
+  );
+
   const handleAuthenticated = useCallback(({ token, user }: { token: string; user: AuthUser }) => {
     setAuthToken(token);
     setAuthUser(user);
@@ -481,6 +611,9 @@ export default function App() {
     setAuthToken(null);
     setAuthUser(null);
     setAuditedId(null);
+    setConnectExchangeId(null);
+    setCredentialsMap({});
+    setServerInfo(null);
     setOpportunities([]);
     setTelemetry([]);
     setAutoTrade((prev) => ({ ...prev, enabled: false }));
@@ -711,12 +844,24 @@ export default function App() {
         {activeTab === 'exchanges' && (
           <ExchangesView
             exchanges={mergedExchanges}
+            credentialsMap={credentialsMap}
+            serverInfo={serverInfo}
             currency={currency}
             usdToBrl={usdToBrl}
             onToggleScan={handleToggleScan}
             onToggleAttackPool={handleToggleAttackPool}
             onUpdateBalance={handleUpdateBalance}
             onPingExchange={handlePingExchange}
+            onOpenConnect={(id) => setConnectExchangeId(id)}
+            onOpenManual={() => setActiveTab('manual')}
+          />
+        )}
+
+        {activeTab === 'manual' && (
+          <ManualView
+            serverInfo={serverInfo}
+            onGoToExchanges={() => setActiveTab('exchanges')}
+            onGoToScanner={() => setActiveTab('scanner')}
           />
         )}
 
@@ -736,7 +881,7 @@ export default function App() {
       {/* Mobile Bottom Navigation (compact <= 64px) */}
       <nav
         aria-label="Navegação móvel"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-[#08080E] border-t border-[#1E1E2E] grid grid-cols-4"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-[#08080E] border-t border-[#1E1E2E] grid grid-cols-5"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -771,6 +916,21 @@ export default function App() {
             executeTrade(opp, cap, 'manual');
             setAuditedId(null);
           }}
+        />
+      )}
+
+      {/* Connect Exchange API Key Modal */}
+      {connectExchangeId && exchangesMap.get(connectExchangeId) && (
+        <ConnectExchangeModal
+          exchange={exchangesMap.get(connectExchangeId)!}
+          credential={credentialsMap[connectExchangeId] ?? null}
+          serverInfo={serverInfo}
+          currency={currency}
+          usdToBrl={usdToBrl}
+          onClose={() => setConnectExchangeId(null)}
+          onSave={handleSaveCredential}
+          onTest={handleTestCredential}
+          onDelete={handleDeleteCredential}
         />
       )}
 

@@ -1,0 +1,30 @@
+# Copie para /etc/nginx/sites-available/arbpulse e troque SEU_DOMINIO.COM
+server {
+    listen 80;
+    server_name SEU_DOMINIO.COM www.SEU_DOMINIO.COM;
+
+    client_max_body_size 1M;
+
+    # SSE stream em tempo real (não pode fazer buffer)
+    location /api/market/stream {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

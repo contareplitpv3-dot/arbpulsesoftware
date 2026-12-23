@@ -1,15 +1,18 @@
 import crypto from 'crypto';
+import {
+  findUserByEmail,
+  findUserById,
+  insertRevokedToken,
+  insertUser,
+  isTokenRevoked,
+  type UserRow,
+} from './db';
 
 export interface PublicUser {
   id: string;
   name: string;
   email: string;
   createdAt: number;
-}
-
-interface StoredUser extends PublicUser {
-  salt: string;
-  passwordHash: string;
 }
 
 interface SessionPayload {
@@ -19,7 +22,7 @@ interface SessionPayload {
   jti: string;
 }
 
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24; // 24 hours
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 const RATE_WINDOW_MS = 1000 * 60 * 5; // 5 minutes
 const MAX_ATTEMPTS = 12;
 
@@ -30,21 +33,18 @@ const SESSION_SECRET: Buffer = process.env.SESSION_SECRET
   ? crypto.createHash('sha256').update(process.env.SESSION_SECRET).digest()
   : crypto.randomBytes(32);
 
-const usersByEmail = new Map<string, StoredUser>();
-const usersById = new Map<string, StoredUser>();
-const revokedTokenIds = new Set<string>();
 const rateAttempts = new Map<string, { count: number; resetAt: number }>();
 
 function hashPassword(password: string, saltHex: string): string {
   return crypto.scryptSync(password, Buffer.from(saltHex, 'hex'), 64).toString('hex');
 }
 
-function toPublicUser(user: StoredUser): PublicUser {
+function toPublicUser(user: UserRow): PublicUser {
   return {
     id: user.id,
     name: user.name,
     email: user.email,
-    createdAt: user.createdAt,
+    createdAt: user.created_at,
   };
 }
 
@@ -92,7 +92,7 @@ export function verifyToken(token: string): SessionPayload | null {
       return null;
     }
     if (Date.now() > parsed.exp) return null;
-    if (revokedTokenIds.has(parsed.jti)) return null;
+    if (isTokenRevoked(parsed.jti)) return null;
     return parsed;
   } catch {
     return null;
@@ -131,7 +131,7 @@ export function registerUser(input: {
   if (rawName.length > 80) {
     return { ok: false, status: 400, error: 'O nome deve ter no máximo 80 caracteres.' };
   }
-  if (usersByEmail.has(rawEmail)) {
+  if (findUserByEmail(rawEmail)) {
     return { ok: false, status: 409, error: 'Este e-mail já está cadastrado. Use a aba Entrar.' };
   }
 
@@ -139,17 +139,16 @@ export function registerUser(input: {
   const passwordHash = hashPassword(rawPassword, salt);
   const displayName = rawName || rawEmail.split('@')[0].slice(0, 32);
 
-  const user: StoredUser = {
+  const user: UserRow = {
     id: crypto.randomUUID(),
     name: displayName,
     email: rawEmail,
-    createdAt: Date.now(),
+    created_at: Date.now(),
     salt,
-    passwordHash,
+    password_hash: passwordHash,
   };
 
-  usersByEmail.set(rawEmail, user);
-  usersById.set(user.id, user);
+  insertUser(user);
 
   const token = signToken({
     sub: user.id,
@@ -175,14 +174,14 @@ export function authenticateUser(input: {
     return { ok: false, status: 400, error: 'Informe sua senha.' };
   }
 
-  const user = usersByEmail.get(rawEmail);
+  const user = findUserByEmail(rawEmail);
   if (!user) {
     return { ok: false, status: 401, error: 'E-mail ou senha incorretos.' };
   }
 
   const candidateHash = hashPassword(rawPassword, user.salt);
   const candidateBuf = Buffer.from(candidateHash, 'hex');
-  const storedBuf = Buffer.from(user.passwordHash, 'hex');
+  const storedBuf = Buffer.from(user.password_hash, 'hex');
   if (candidateBuf.length !== storedBuf.length || !crypto.timingSafeEqual(candidateBuf, storedBuf)) {
     return { ok: false, status: 401, error: 'E-mail ou senha incorretos.' };
   }
@@ -200,14 +199,14 @@ export function authenticateUser(input: {
 export function getUserFromToken(token: string): PublicUser | null {
   const payload = verifyToken(token);
   if (!payload) return null;
-  const user = usersById.get(payload.sub);
+  const user = findUserById(payload.sub);
   return user ? toPublicUser(user) : null;
 }
 
 export function revokeToken(token: string): void {
   const payload = verifyToken(token);
   if (payload) {
-    revokedTokenIds.add(payload.jti);
+    insertRevokedToken(payload.jti, payload.exp);
   }
 }
 
