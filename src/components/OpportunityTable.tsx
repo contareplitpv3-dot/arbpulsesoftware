@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { ArrowRight, ArrowUpDown, BookOpen, LayoutGrid, List, Search } from 'lucide-react';
+import { ArrowRight, ArrowUpDown, LayoutGrid, List, Play, Search } from 'lucide-react';
 import type {
   ArbitrageOpportunity,
   ExchangeId,
@@ -339,7 +339,7 @@ export function OpportunityTable({
                   </div>
                 </div>
 
-                {/* Centered Footer: Real net profit + Auditar */}
+                {/* Centered Footer: Real net profit + Executar */}
                 <div className="mt-auto pt-3 border-t border-[#181826] w-full flex flex-col items-center gap-2.5">
                   <div>
                     <div className="text-[11px] text-[#6E6E85]">
@@ -360,11 +360,11 @@ export function OpportunityTable({
                       e.stopPropagation();
                       onAudit(opp);
                     }}
-                    aria-label={`Auditar order book de ${opp.symbol}`}
+                    aria-label={`Executar ${opp.symbol}`}
                     className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl bg-[#1A1A28] border border-[#2C2C42] group-hover:bg-[#FF6B00] group-hover:border-[#FF7E1D] group-hover:text-[#08080C] text-[#F5F5FA] transition-all cursor-pointer whitespace-nowrap shrink-0"
                   >
-                    <BookOpen className="w-3.5 h-3.5" />
-                    <span>Auditar</span>
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>Executar</span>
                   </button>
                 </div>
               </article>
@@ -517,11 +517,11 @@ export function OpportunityTable({
                           e.stopPropagation();
                           onAudit(opp);
                         }}
-                        aria-label={`Auditar order book de ${opp.symbol}`}
+                        aria-label={`Executar ${opp.symbol}`}
                         className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[#1A1A28] border border-[#2C2C42] hover:bg-[#FF6B00] hover:border-[#FF7E1D] hover:shadow-[0_0_16px_-2px_rgba(255,107,0,0.65)] text-[#F5F5FA] hover:text-[#08080C] transition-all cursor-pointer whitespace-nowrap shrink-0"
                       >
-                        <BookOpen className="w-3.5 h-3.5" />
-                        <span>Auditar</span>
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>Executar</span>
                       </button>
                     </td>
                   </tr>

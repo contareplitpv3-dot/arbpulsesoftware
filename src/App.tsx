@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, BookOpen, Bot, History, Link2, LogOut, Power, TrendingUp } from 'lucide-react';
+import { Activity, BookOpen, History, Link2, LogOut, TrendingUp } from 'lucide-react';
 import type {
   ArbitrageOpportunity,
-  AutoTradeConfig,
   ExchangeCredentialMeta,
   ExchangeId,
   ExchangeInfo,
@@ -23,7 +22,6 @@ import {
 import { playPulseAlert } from './utils/audioAlert';
 import { AssetLogo } from './components/AssetLogo';
 import {
-  DEFAULT_AUTO_TRADE_CONFIG,
   loadPersistedState,
   savePersistedState,
   type PersistedExchangePrefs,
@@ -31,18 +29,17 @@ import {
 import { LivePerformanceChart } from './components/LivePerformanceChart';
 import { OpportunityTable } from './components/OpportunityTable';
 import { OrderBookAuditor } from './components/OrderBookAuditor';
-import { AutoTradeView } from './components/AutoTradeView';
+import { TradeExecutionModal } from './components/TradeExecutionModal';
 import { ExchangesView } from './components/ExchangesView';
 import { HistoryView } from './components/HistoryView';
 import { ManualView } from './components/ManualView';
 import { ConnectExchangeModal } from './components/ConnectExchangeModal';
 import { HomeView, type AuthUser } from './components/HomeView';
 
-type NavTab = 'scanner' | 'autotrade' | 'exchanges' | 'manual' | 'history';
+type NavTab = 'scanner' | 'exchanges' | 'manual' | 'history';
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof TrendingUp }> = [
   { id: 'scanner', label: 'Scanner', icon: TrendingUp },
-  { id: 'autotrade', label: 'Auto Trade', icon: Bot },
   { id: 'exchanges', label: 'Corretoras', icon: Link2 },
   { id: 'manual', label: 'Manual', icon: BookOpen },
   { id: 'history', label: 'Histórico', icon: History },
@@ -65,20 +62,19 @@ export default function App() {
   const [exchangePrefs, setExchangePrefs] = useState<Partial<Record<ExchangeId, PersistedExchangePrefs>>>(
     persisted.exchangePrefs ?? {}
   );
-  const [autoTrade, setAutoTrade] = useState<AutoTradeConfig>({
-    ...DEFAULT_AUTO_TRADE_CONFIG,
-    ...(persisted.autoTrade ?? {}),
-  });
   const [trades, setTrades] = useState<ExecutedTrade[]>(persisted.trades ?? []);
   const [telemetry, setTelemetry] = useState<TelemetryPoint[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [auditedId, setAuditedId] = useState<string | null>(null);
+  const [executingTrade, setExecutingTrade] = useState<{
+    opp: ArbitrageOpportunity;
+    capitalUsdt: number;
+  } | null>(null);
   const [connectExchangeId, setConnectExchangeId] = useState<ExchangeId | null>(null);
   const [credentialsMap, setCredentialsMap] = useState<Partial<Record<ExchangeId, ExchangeCredentialMeta>>>({});
   const [serverInfo, setServerInfo] = useState<ServerInfoResponse | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [lastBotStatus, setLastBotStatus] = useState<string>('Aguardando ativação do usuário.');
 
   const [filters, setFilters] = useState<FilterState>({
     search: '',
@@ -93,17 +89,14 @@ export default function App() {
   });
 
   const lastAlertAtRef = useRef<number>(0);
-  const lastAutoRunAtRef = useRef<number>(0);
   const tradesRef = useRef<ExecutedTrade[]>(trades);
   const exchangesRef = useRef<ExchangeInfo[]>([]);
   const exchangePrefsRef = useRef(exchangePrefs);
-  const autoTradeRef = useRef(autoTrade);
   const currencyRef = useRef(currency);
   const usdToBrlRef = useRef(usdToBrl);
 
   useEffect(() => { tradesRef.current = trades; }, [trades]);
   useEffect(() => { exchangePrefsRef.current = exchangePrefs; }, [exchangePrefs]);
-  useEffect(() => { autoTradeRef.current = autoTrade; }, [autoTrade]);
   useEffect(() => { currencyRef.current = currency; }, [currency]);
   useEffect(() => { usdToBrlRef.current = usdToBrl; }, [usdToBrl]);
 
@@ -113,11 +106,10 @@ export default function App() {
       currency,
       auditCapitalUsdt: filters.auditCapitalUsdt,
       viewMode,
-      autoTrade,
       exchangePrefs,
       trades,
     });
-  }, [currency, filters.auditCapitalUsdt, viewMode, autoTrade, exchangePrefs, trades]);
+  }, [currency, filters.auditCapitalUsdt, viewMode, exchangePrefs, trades]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -162,7 +154,7 @@ export default function App() {
   );
 
   const executeTrade = useCallback(
-    (opp: ArbitrageOpportunity, capitalUsdt: number, origin: 'manual' | 'auto_trade') => {
+    (opp: ArbitrageOpportunity, capitalUsdt: number) => {
       const currentExchanges = exchangesRef.current;
       const exMap = new Map<ExchangeId, ExchangeInfo>();
       for (const e of currentExchanges) exMap.set(e.id, e);
@@ -192,59 +184,48 @@ export default function App() {
         netProfitUsdt: audit.netProfitUsdt,
         roiPct: audit.roiPct,
         network: opp.network.network,
-        origin,
-        mode: autoTradeRef.current.mode,
+        origin: 'manual',
+        mode: 'paper',
         status: audit.valid ? 'completed' : 'partial',
       };
 
       setTrades((prev) => [trade, ...prev]);
 
-      // Smart capital repositioning across buy -> sell exchange (mirrors transcript workflow)
-      if (autoTradeRef.current.repositionCapital || origin === 'manual') {
-        setExchangePrefs((prev) => {
-          const next = { ...prev };
-          const curBuy = next[opp.buyExchange] ?? {
-            enabledForScan: buyEx?.enabledForScan ?? true,
-            isAttackPool: buyEx?.isAttackPool ?? true,
-            balanceUsdt: buyEx?.balanceUsdt ?? 1000,
-          };
-          const curSell = next[opp.sellExchange] ?? {
-            enabledForScan: sellEx?.enabledForScan ?? true,
-            isAttackPool: sellEx?.isAttackPool ?? true,
-            balanceUsdt: sellEx?.balanceUsdt ?? 1000,
-          };
+      // Reposition capital across buy -> sell exchange after confirmed trade
+      setExchangePrefs((prev) => {
+        const next = { ...prev };
+        const curBuy = next[opp.buyExchange] ?? {
+          enabledForScan: buyEx?.enabledForScan ?? true,
+          isAttackPool: buyEx?.isAttackPool ?? true,
+          balanceUsdt: buyEx?.balanceUsdt ?? 1000,
+        };
+        const curSell = next[opp.sellExchange] ?? {
+          enabledForScan: sellEx?.enabledForScan ?? true,
+          isAttackPool: sellEx?.isAttackPool ?? true,
+          balanceUsdt: sellEx?.balanceUsdt ?? 1000,
+        };
 
-          next[opp.buyExchange] = {
-            ...curBuy,
-            balanceUsdt: Math.max(0, Math.round((curBuy.balanceUsdt - capitalUsdt) * 100) / 100),
-          };
-          next[opp.sellExchange] = {
-            ...curSell,
-            isAttackPool: true, // Destination exchange becomes next attack hub
-            balanceUsdt: Math.max(
-              0,
-              Math.round((curSell.balanceUsdt + capitalUsdt + audit.netProfitUsdt) * 100) / 100
-            ),
-          };
-          return next;
-        });
-      }
+        next[opp.buyExchange] = {
+          ...curBuy,
+          balanceUsdt: Math.max(0, Math.round((curBuy.balanceUsdt - capitalUsdt) * 100) / 100),
+        };
+        next[opp.sellExchange] = {
+          ...curSell,
+          isAttackPool: true,
+          balanceUsdt: Math.max(
+            0,
+            Math.round((curSell.balanceUsdt + capitalUsdt + audit.netProfitUsdt) * 100) / 100
+          ),
+        };
+        return next;
+      });
 
-      if (autoTradeRef.current.soundAlertEnabled) {
-        playPulseAlert('trade');
-      }
+      playPulseAlert('trade');
 
       const formattedNet = formatMoney(audit.netProfitUsdt, currencyRef.current, usdToBrlRef.current, {
         signed: true,
       });
-      showToast(
-        `${origin === 'auto_trade' ? 'Auto Trade' : 'Ordem executada'}: ${opp.symbol} (${formattedNet})`
-      );
-      if (origin === 'auto_trade') {
-        setLastBotStatus(
-          `Última execução: ${opp.symbol} (${opp.buyExchange.toUpperCase()} → ${opp.sellExchange.toUpperCase()}) com ${formattedNet}.`
-        );
-      }
+      showToast(`Ordem executada: ${opp.symbol} (${formattedNet})`);
     },
     [showToast]
   );
@@ -285,66 +266,13 @@ export default function App() {
       ]);
 
       // In-dashboard sound alert for strong spreads
-      const cfg = autoTradeRef.current;
       const now = Date.now();
-      if (
-        cfg.soundAlertEnabled &&
-        bestSpread >= cfg.soundAlertMinSpreadPct &&
-        now - lastAlertAtRef.current > 45_000
-      ) {
+      if (bestSpread >= 5.0 && now - lastAlertAtRef.current > 45_000) {
         lastAlertAtRef.current = now;
         playPulseAlert('opportunity');
       }
-
-      // Autonomous Auto Trade execution check
-      if (cfg.enabled && now - lastAutoRunAtRef.current >= cfg.intervalSeconds * 1000) {
-        const curEx = exchangesRef.current.length > 0 ? exchangesRef.current : snap.exchanges;
-        const exMap = new Map<ExchangeId, ExchangeInfo>();
-        for (const e of curEx) exMap.set(e.id, e);
-
-        let bestCandidate: { opp: ArbitrageOpportunity; profit: number } | null = null;
-        for (const opp of snap.opportunities) {
-          const buyEx = exMap.get(opp.buyExchange);
-          const sellEx = exMap.get(opp.sellExchange);
-          if (buyEx && !buyEx.enabledForScan) continue;
-          if (sellEx && !sellEx.enabledForScan) continue;
-          if (cfg.restrictBuyToAttackPool && buyEx && !buyEx.isAttackPool) continue;
-          if (cfg.fastNetworkOnly && (opp.network.status !== 'open' || opp.network.estimatedMinutes > cfg.maxNetworkMinutes)) {
-            continue;
-          }
-
-          const audit = sweepOrderBook({
-            capitalUsdt: cfg.capitalPerTradeUsdt,
-            buyAsks: opp.buyBook,
-            sellBids: opp.sellBook,
-            buyFeePct: buyEx?.takerFeePct ?? 0.1,
-            sellFeePct: sellEx?.takerFeePct ?? 0.1,
-            networkFeeUsdt: opp.network.feeUsdt,
-          });
-
-          if (
-            audit.valid &&
-            audit.effectiveSpreadPct >= cfg.minNetSpreadPct &&
-            audit.netProfitUsdt >= cfg.minNetProfitUsdt &&
-            audit.totalSlippagePct <= cfg.maxSlippagePct
-          ) {
-            if (!bestCandidate || audit.netProfitUsdt > bestCandidate.profit) {
-              bestCandidate = { opp, profit: audit.netProfitUsdt };
-            }
-          }
-        }
-
-        lastAutoRunAtRef.current = now;
-        if (bestCandidate) {
-          executeTrade(bestCandidate.opp, cfg.capitalPerTradeUsdt, 'auto_trade');
-        } else {
-          setLastBotStatus(
-            `Varrendo ${snap.opportunities.length} pares · Nenhuma rota atingiu lucro mín. e limite de slippage.`
-          );
-        }
-      }
     },
-    [executeTrade]
+    []
   );
 
   // Connect to 1-second SSE stream only after the user signs in
@@ -611,12 +539,12 @@ export default function App() {
     setAuthToken(null);
     setAuthUser(null);
     setAuditedId(null);
+    setExecutingTrade(null);
     setConnectExchangeId(null);
     setCredentialsMap({});
     setServerInfo(null);
     setOpportunities([]);
     setTelemetry([]);
-    setAutoTrade((prev) => ({ ...prev, enabled: false }));
     if (token) {
       try {
         await fetch('/api/auth/logout', {
@@ -673,35 +601,17 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Action + Compact Logout */}
+          {/* Zone 3: Compact Logout */}
           <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                const next = !autoTrade.enabled;
-                setAutoTrade((prev) => ({ ...prev, enabled: next }));
-                setLastBotStatus(
-                  next ? 'Auto Trade ativo — analisando liquidez em tempo real.' : 'Auto Trade pausado pelo usuário.'
-                );
-                showToast(next ? 'Auto Trade ativado' : 'Auto Trade pausado');
-              }}
-              className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap shrink-0 cursor-pointer ${
-                autoTrade.enabled
-                  ? 'cyber-btn-neon'
-                  : 'bg-[#12121B] border border-[#FF6B00]/45 text-[#F5F5FA] hover:border-[#FF8A2B] hover:shadow-[0_0_16px_-4px_rgba(255,107,0,0.6)]'
-              }`}
-            >
-              <Power className="w-3.5 h-3.5" />
-              <span>{autoTrade.enabled ? 'Robô ativo' : 'Ativar robô'}</span>
-            </button>
             <button
               type="button"
               onClick={() => void handleLogout()}
               aria-label={`Sair da conta (${authUser.email})`}
               title={`Sair (${authUser.name})`}
-              className="p-2 rounded-xl bg-[#0C0C14] border border-[#222233] text-[#A1A1B5] hover:text-[#F5F5FA] hover:border-[#FF4D6A]/50 transition-colors cursor-pointer shrink-0"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#0C0C14] border border-[#222233] text-xs font-semibold text-[#A1A1B5] hover:text-[#F5F5FA] hover:border-[#FF4D6A]/50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
-              <LogOut className="w-4 h-4" />
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sair</span>
             </button>
           </div>
         </div>
@@ -724,7 +634,7 @@ export default function App() {
                   Scanner em tempo real
                 </h1>
                 <p className="text-xs sm:text-sm text-[#A1A1B5] mt-1 tabular-nums">
-                  {totalPairsTracked} pares monitorados em {mergedExchanges.length} corretoras · Clique em qualquer oportunidade para auditar liquidez e slippage.
+                  {totalPairsTracked} pares monitorados em {mergedExchanges.length} corretoras · Modo semiautomático: clique em um ativo ou em Executar para escolher o capital e confirmar.
                 </p>
               </div>
 
@@ -828,19 +738,6 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'autotrade' && (
-          <AutoTradeView
-            config={autoTrade}
-            onChangeConfig={(next) => setAutoTrade((prev) => ({ ...prev, ...next }))}
-            exchanges={mergedExchanges}
-            onToggleAttackPool={handleToggleAttackPool}
-            trades={trades}
-            currency={currency}
-            usdToBrl={usdToBrl}
-            lastBotStatus={lastBotStatus}
-          />
-        )}
-
         {activeTab === 'exchanges' && (
           <ExchangesView
             exchanges={mergedExchanges}
@@ -881,7 +778,7 @@ export default function App() {
       {/* Mobile Bottom Navigation (compact <= 64px) */}
       <nav
         aria-label="Navegação móvel"
-        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-[#08080E] border-t border-[#1E1E2E] grid grid-cols-5"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-[#08080E] border-t border-[#1E1E2E] grid grid-cols-4"
       >
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
@@ -913,8 +810,25 @@ export default function App() {
           usdToBrl={usdToBrl}
           onClose={() => setAuditedId(null)}
           onExecute={(opp, cap) => {
-            executeTrade(opp, cap, 'manual');
             setAuditedId(null);
+            setExecutingTrade({ opp, capitalUsdt: cap });
+          }}
+        />
+      )}
+
+      {/* Step-by-Step Execution Checklist Modal */}
+      {executingTrade && (
+        <TradeExecutionModal
+          opportunity={executingTrade.opp}
+          capitalUsdt={executingTrade.capitalUsdt}
+          exchangesMap={exchangesMap}
+          currency={currency}
+          usdToBrl={usdToBrl}
+          onCommit={(opp, cap) => executeTrade(opp, cap)}
+          onClose={() => setExecutingTrade(null)}
+          onGoToHistory={() => {
+            setExecutingTrade(null);
+            setActiveTab('history');
           }}
         />
       )}

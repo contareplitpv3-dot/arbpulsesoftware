@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { ArrowRight, Download, Trash2 } from 'lucide-react';
 import type { ExecutedTrade, QuoteCurrency } from '../types/arbitrage';
 import { escapeCsvCell, formatMoney, formatPercent } from '../utils/arbitrageEngine';
@@ -12,12 +12,7 @@ interface HistoryViewProps {
 }
 
 export function HistoryView({ trades, currency, usdToBrl, onClearHistory }: HistoryViewProps) {
-  const [originFilter, setOriginFilter] = useState<'all' | 'manual' | 'auto_trade'>('all');
-
-  const filtered = useMemo(() => {
-    if (originFilter === 'all') return trades;
-    return trades.filter((t) => t.origin === originFilter);
-  }, [trades, originFilter]);
+  const filtered = trades;
 
   const totals = useMemo(() => {
     const net = filtered.reduce((acc, t) => acc + t.netProfitUsdt, 0);
@@ -55,7 +50,7 @@ export function HistoryView({ trades, currency, usdToBrl, onClearHistory }: Hist
           t.totalSlippagePct.toFixed(2),
           t.totalFeesUsdt.toFixed(2),
           t.netProfitUsdt.toFixed(2),
-          t.origin === 'auto_trade' ? 'Auto Trade' : 'Manual',
+          'Semiautomática',
         ]
           .map(escapeCsvCell)
           .join(',')
@@ -77,33 +72,11 @@ export function HistoryView({ trades, currency, usdToBrl, onClearHistory }: Hist
         <div>
           <h1 className="text-xl sm:text-2xl font-bold text-[#F5F5FA]">Histórico de operações</h1>
           <p className="text-sm text-[#A1A1B5] mt-1">
-            Registro completo das execuções manuais e automáticas com auditoria de book.
+            Registro completo das operações semiautomáticas com auditoria de book.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center justify-center gap-2">
-          <div className="flex items-center bg-[#08080E] border border-[#222233] rounded-xl p-1">
-            {(
-              [
-                { id: 'all', label: 'Todas' },
-                { id: 'manual', label: 'Manual' },
-                { id: 'auto_trade', label: 'Auto Trade' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setOriginFilter(tab.id)}
-                className={`px-3 py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer whitespace-nowrap ${
-                  originFilter === tab.id
-                    ? 'cyber-btn-neon'
-                    : 'text-[#A1A1B5] hover:text-[#F5F5FA]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
 
           <button
             type="button"
@@ -181,7 +154,7 @@ export function HistoryView({ trades, currency, usdToBrl, onClearHistory }: Hist
               {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-12 px-4 text-center text-sm text-[#6E6E85]">
-                    Nenhuma operação registrada ainda. Audite um par no Scanner e clique em &ldquo;Executar com Book Auditado&rdquo;.
+                    Nenhuma operação registrada ainda. Clique em um ativo ou em Executar no Scanner para escolher o capital e confirmar.
                   </td>
                 </tr>
               ) : (
@@ -224,7 +197,7 @@ export function HistoryView({ trades, currency, usdToBrl, onClearHistory }: Hist
                       {formatMoney(t.netProfitUsdt, currency, usdToBrl, { signed: true })}
                     </td>
                     <td className="py-3 pl-3 pr-4 whitespace-nowrap text-center text-xs text-[#A1A1B5]">
-                      {t.origin === 'auto_trade' ? 'Auto Trade' : 'Manual'}
+                      Semiautomática
                     </td>
                   </tr>
                 ))

@@ -1,4 +1,4 @@
-import type { AutoTradeConfig, ExchangeId, ExecutedTrade, QuoteCurrency } from '../types/arbitrage';
+import type { ExchangeId, ExecutedTrade, QuoteCurrency } from '../types/arbitrage';
 
 const STORAGE_KEY = 'arbpulse_state_v1';
 
@@ -12,26 +12,9 @@ export interface PersistedAppState {
   currency: QuoteCurrency;
   auditCapitalUsdt: number;
   viewMode?: 'list' | 'catalog';
-  autoTrade: AutoTradeConfig;
   exchangePrefs: Partial<Record<ExchangeId, PersistedExchangePrefs>>;
   trades: ExecutedTrade[];
 }
-
-export const DEFAULT_AUTO_TRADE_CONFIG: AutoTradeConfig = {
-  enabled: false,
-  mode: 'paper',
-  capitalPerTradeUsdt: 500,
-  minNetSpreadPct: 1.0,
-  minNetProfitUsdt: 5,
-  maxSlippagePct: 1.2,
-  fastNetworkOnly: true,
-  maxNetworkMinutes: 5,
-  intervalSeconds: 4,
-  soundAlertEnabled: true,
-  soundAlertMinSpreadPct: 5.0,
-  repositionCapital: true,
-  restrictBuyToAttackPool: false,
-};
 
 export function loadPersistedState(): Partial<PersistedAppState> {
   if (typeof window === 'undefined') return {};
@@ -39,7 +22,13 @@ export function loadPersistedState(): Partial<PersistedAppState> {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as Partial<PersistedAppState>;
-    return typeof parsed === 'object' && parsed !== null ? parsed : {};
+    if (typeof parsed !== 'object' || parsed === null) return {};
+    const trades = Array.isArray(parsed.trades)
+      ? parsed.trades
+          .filter((t) => t && (t.origin as string) !== 'auto_trade')
+          .map((t) => ({ ...t, origin: 'manual' as const }))
+      : undefined;
+    return { ...parsed, trades };
   } catch {
     return {};
   }

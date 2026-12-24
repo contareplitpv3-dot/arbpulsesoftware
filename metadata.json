@@ -1,6 +1,6 @@
 {
   "name": "ARBPULSE",
-  "description": "Painel minimalista em tempo real para arbitragem de criptomoedas com auditoria de order book, liquidez e automação multi-corretoras.",
+  "description": "Painel minimalista em tempo real para arbitragem de criptomoedas com auditoria de order book, liquidez e operação semiautomática multi-corretoras.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

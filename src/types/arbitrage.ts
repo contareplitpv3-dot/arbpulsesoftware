@@ -140,7 +140,7 @@ export interface ExecutedTrade {
   netProfitUsdt: number;
   roiPct: number;
   network: string;
-  origin: 'manual' | 'auto_trade';
+  origin: 'manual';
   mode: 'paper' | 'live_api';
   status: 'completed' | 'partial';
 }
@@ -152,22 +152,6 @@ export interface TelemetryPoint {
   bestSpreadPct: number;
   avgSpreadPct: number;
   totalLiquidityUsdt: number;
-}
-
-export interface AutoTradeConfig {
-  enabled: boolean;
-  mode: 'paper' | 'live_api';
-  capitalPerTradeUsdt: number;
-  minNetSpreadPct: number;
-  minNetProfitUsdt: number;
-  maxSlippagePct: number;
-  fastNetworkOnly: boolean;
-  maxNetworkMinutes: number;
-  intervalSeconds: number;
-  soundAlertEnabled: boolean;
-  soundAlertMinSpreadPct: number;
-  repositionCapital: boolean;
-  restrictBuyToAttackPool: boolean;
 }
 
 export interface MarketSnapshotResponse {

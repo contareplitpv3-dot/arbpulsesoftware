@@ -34,7 +34,7 @@ const FAQS = [
   },
   {
     q: 'Qual a diferença entre saldo simulado e saldo real?',
-    a: 'Quando você conecta a API Key na aba Corretoras e testa, o ARBPULSE consulta seu saldo real em stablecoins (USDT/USDC) diretamente na corretora. Já o Auto Trade desta versão roda em modo simulação/auditoria segura para você validar suas regras sem arriscar ordens acidentais.',
+    a: 'Quando você conecta a API Key na aba Corretoras e testa, o ARBPULSE consulta seu saldo real em stablecoins (USDT/USDC) diretamente na corretora. As operações funcionam em modo semiautomático: você analisa o book, escolhe o capital e confirma cada execução em ambiente de simulação segura.',
   },
   {
     q: 'Por que algumas corretoras pedem Passphrase?',
