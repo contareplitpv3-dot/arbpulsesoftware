@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -46,13 +47,19 @@ let dbInstance: DatabaseSync | null = null;
 export function getDb(): DatabaseSync {
   if (dbInstance) return dbInstance;
 
-  const dbPath = resolveDatabasePath();
-  const dir = path.dirname(dbPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let dbPath = resolveDatabasePath();
+  let db: DatabaseSync;
+  try {
+    const dir = path.dirname(dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    db = new DatabaseSync(dbPath);
+  } catch (err) {
+    console.warn('[DB] Primary SQLite path unavailable, falling back to tmpdir:', err);
+    dbPath = path.join(os.tmpdir(), 'arbpulse.sqlite');
+    db = new DatabaseSync(dbPath);
   }
-
-  const db = new DatabaseSync(dbPath);
   try {
     fs.chmodSync(dbPath, 0o600);
   } catch {

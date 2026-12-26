@@ -142,7 +142,30 @@ export interface ExecutedTrade {
   network: string;
   origin: 'manual';
   mode: 'paper' | 'live_api';
-  status: 'completed' | 'partial';
+  status: 'completed' | 'partial' | 'failed';
+  buyOrderId?: string;
+  sellOrderId?: string;
+  note?: string;
+}
+
+export interface LiveOrderLegResult {
+  ok: boolean;
+  exchangeId: ExchangeId;
+  side: 'buy' | 'sell';
+  orderId?: string;
+  executedQty?: number;
+  avgPrice?: number;
+  quoteAmount?: number;
+  message: string;
+}
+
+export interface LiveTradeExecutionResponse {
+  ok: boolean;
+  status: 'completed' | 'partial' | 'failed';
+  message: string;
+  buyOrder: LiveOrderLegResult;
+  sellOrder?: LiveOrderLegResult;
+  trade?: ExecutedTrade;
 }
 
 export interface TelemetryPoint {
@@ -193,5 +216,6 @@ export interface ServerInfoResponse {
   sessionSecretConfigured: boolean;
   publicServerIp: string | null;
   liveTestSupportedExchanges: ExchangeId[];
+  liveTradeSupportedExchanges?: ExchangeId[];
   passphraseExchanges: ExchangeId[];
 }

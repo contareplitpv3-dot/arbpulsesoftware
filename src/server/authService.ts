@@ -6,7 +6,7 @@ import {
   insertUser,
   isTokenRevoked,
   type UserRow,
-} from './db';
+} from './db.ts';
 
 export interface PublicUser {
   id: string;

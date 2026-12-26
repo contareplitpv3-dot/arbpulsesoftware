@@ -70,6 +70,7 @@ export default function App() {
   const [executingTrade, setExecutingTrade] = useState<{
     opp: ArbitrageOpportunity;
     capitalUsdt: number;
+    mode: 'paper' | 'live_api';
   } | null>(null);
   const [connectExchangeId, setConnectExchangeId] = useState<ExchangeId | null>(null);
   const [credentialsMap, setCredentialsMap] = useState<Partial<Record<ExchangeId, ExchangeCredentialMeta>>>({});
@@ -634,7 +635,7 @@ export default function App() {
                   Scanner em tempo real
                 </h1>
                 <p className="text-xs sm:text-sm text-[#A1A1B5] mt-1 tabular-nums">
-                  {totalPairsTracked} pares monitorados em {mergedExchanges.length} corretoras · Modo semiautomático: clique em um ativo ou em Executar para escolher o capital e confirmar.
+                  {totalPairsTracked} cruzamentos reais em {mergedExchanges.filter((e) => e.connected && e.feedSource === 'live_api').length}/{mergedExchanges.length} corretoras online · Preços e order books direto das APIs públicas.
                 </p>
               </div>
 
@@ -804,27 +805,46 @@ export default function App() {
         <OrderBookAuditor
           opportunity={auditedOpportunity}
           exchangesMap={exchangesMap}
+          credentialsMap={credentialsMap}
+          liveTradeSupported={
+            serverInfo?.liveTradeSupportedExchanges ?? ['binance', 'bybit', 'okx', 'kucoin', 'gate', 'mexc', 'bitget']
+          }
           capitalUsdt={filters.auditCapitalUsdt}
           onChangeCapital={(cap) => setFilters((prev) => ({ ...prev, auditCapitalUsdt: cap }))}
           currency={currency}
           usdToBrl={usdToBrl}
           onClose={() => setAuditedId(null)}
-          onExecute={(opp, cap) => {
+          onExecute={(opp, cap, mode) => {
             setAuditedId(null);
-            setExecutingTrade({ opp, capitalUsdt: cap });
+            setExecutingTrade({ opp, capitalUsdt: cap, mode });
+          }}
+          onOpenConnect={(exchangeId) => {
+            setAuditedId(null);
+            setConnectExchangeId(exchangeId);
           }}
         />
       )}
 
-      {/* Step-by-Step Execution Checklist Modal */}
+      {/* Step-by-Step Execution / Real API Confirmation Modal */}
       {executingTrade && (
         <TradeExecutionModal
           opportunity={executingTrade.opp}
           capitalUsdt={executingTrade.capitalUsdt}
+          mode={executingTrade.mode}
+          authToken={authToken}
           exchangesMap={exchangesMap}
           currency={currency}
           usdToBrl={usdToBrl}
-          onCommit={(opp, cap) => executeTrade(opp, cap)}
+          onCommitPaper={(opp, cap) => executeTrade(opp, cap)}
+          onRecordLiveTrade={(trade) => {
+            setTrades((prev) => [trade, ...prev]);
+            playPulseAlert('trade');
+            showToast(
+              trade.status === 'completed'
+                ? `Ordem real enviada: ${trade.symbol}`
+                : `Execução parcial: ${trade.symbol}`
+            );
+          }}
           onClose={() => setExecutingTrade(null)}
           onGoToHistory={() => {
             setExecutingTrade(null);

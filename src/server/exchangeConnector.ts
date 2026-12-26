@@ -441,3 +441,482 @@ export async function testExchangeConnection(
     };
   }
 }
+
+export const LIVE_TRADE_SUPPORTED_EXCHANGES = new Set<ExchangeId>([
+  'binance',
+  'bybit',
+  'okx',
+  'kucoin',
+  'gate',
+  'mexc',
+  'bitget',
+]);
+
+export interface SpotMarketOrderInput {
+  cred: DecryptedCredentialInput;
+  symbol: string; // e.g. NEAR/USDT
+  side: 'buy' | 'sell';
+  quoteAmountUsdt?: number; // used on buy side
+  baseQty?: number; // used on sell side
+  refPrice: number; // used only for rounding / fallback quote calc
+}
+
+export interface SpotMarketOrderResult {
+  ok: boolean;
+  exchangeId: ExchangeId;
+  side: 'buy' | 'sell';
+  orderId?: string;
+  executedQty?: number;
+  avgPrice?: number;
+  quoteAmount?: number;
+  message: string;
+}
+
+function roundStep(val: number, decimals: number): string {
+  const factor = 10 ** decimals;
+  return (Math.floor(val * factor) / factor).toFixed(decimals);
+}
+
+function qtyDecimalsForPrice(price: number): number {
+  if (price >= 10000) return 5;
+  if (price >= 1000) return 4;
+  if (price >= 10) return 3;
+  if (price >= 1) return 2;
+  return 1;
+}
+
+async function placeBinanceOrder(input: SpotMarketOrderInput): Promise<SpotMarketOrderResult> {
+  const [base, quote] = input.symbol.split('/');
+  const pair = `${base}${quote}`;
+  const ts = Date.now();
+  const params = new URLSearchParams({
+    symbol: pair,
+    side: input.side.toUpperCase(),
+    type: 'MARKET',
+    timestamp: String(ts),
+    recvWindow: '10000',
+  });
+  if (input.side === 'buy') {
+    params.set('quoteOrderQty', roundStep(input.quoteAmountUsdt ?? 0, 2));
+  } else {
+    params.set('quantity', roundStep(input.baseQty ?? 0, qtyDecimalsForPrice(input.refPrice)));
+  }
+  const query = params.toString();
+  const sig = crypto.createHmac('sha256', input.cred.apiSecret).update(query).digest('hex');
+  const { status, data } = await fetchJsonSafe(`https://api.binance.com/api/v3/order?${query}&signature=${sig}`, {
+    method: 'POST',
+    headers: { 'X-MBX-APIKEY': input.cred.apiKey },
+  });
+  if (status !== 200 || !data?.orderId) {
+    const msg = typeof data?.msg === 'string' ? data.msg : `HTTP ${status}`;
+    return { ok: false, exchangeId: 'binance', side: input.side, message: `Binance recusou a ordem: ${msg}` };
+  }
+  const executedQty = Number(data.executedQty) || undefined;
+  const quoteAmount = Number(data.cummulativeQuoteQty) || undefined;
+  const avgPrice = executedQty && quoteAmount ? quoteAmount / executedQty : undefined;
+  return {
+    ok: true,
+    exchangeId: 'binance',
+    side: input.side,
+    orderId: String(data.orderId),
+    executedQty,
+    quoteAmount,
+    avgPrice,
+    message: `Ordem ${input.side === 'buy' ? 'compra' : 'venda'} executada na Binance (#${data.orderId}).`,
+  };
+}
+
+async function placeBybitOrder(input: SpotMarketOrderInput): Promise<SpotMarketOrderResult> {
+  const [base, quote] = input.symbol.split('/');
+  const pair = `${base}${quote}`;
+  const ts = Date.now().toString();
+  const recvWindow = '10000';
+  const bodyObj =
+    input.side === 'buy'
+      ? {
+          category: 'spot',
+          symbol: pair,
+          side: 'Buy',
+          orderType: 'Market',
+          qty: roundStep(input.quoteAmountUsdt ?? 0, 2),
+          marketUnit: 'quoteCoin',
+        }
+      : {
+          category: 'spot',
+          symbol: pair,
+          side: 'Sell',
+          orderType: 'Market',
+          qty: roundStep(input.baseQty ?? 0, qtyDecimalsForPrice(input.refPrice)),
+          marketUnit: 'baseCoin',
+        };
+  const body = JSON.stringify(bodyObj);
+  const sig = crypto
+    .createHmac('sha256', input.cred.apiSecret)
+    .update(`${ts}${input.cred.apiKey}${recvWindow}${body}`)
+    .digest('hex');
+
+  const { status, data } = await fetchJsonSafe('https://api.bybit.com/v5/order/create', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-BAPI-API-KEY': input.cred.apiKey,
+      'X-BAPI-TIMESTAMP': ts,
+      'X-BAPI-RECV-WINDOW': recvWindow,
+      'X-BAPI-SIGN': sig,
+    },
+    body,
+  });
+  if (status !== 200 || data?.retCode !== 0 || !data?.result?.orderId) {
+    const msg = typeof data?.retMsg === 'string' ? data.retMsg : `HTTP ${status}`;
+    return { ok: false, exchangeId: 'bybit', side: input.side, message: `Bybit recusou a ordem: ${msg}` };
+  }
+  const orderId = String(data.result.orderId);
+  const estQty =
+    input.side === 'buy'
+      ? input.refPrice > 0
+        ? (input.quoteAmountUsdt ?? 0) / input.refPrice
+        : undefined
+      : input.baseQty;
+  return {
+    ok: true,
+    exchangeId: 'bybit',
+    side: input.side,
+    orderId,
+    executedQty: estQty,
+    avgPrice: input.refPrice,
+    quoteAmount: input.side === 'buy' ? input.quoteAmountUsdt : (estQty ?? 0) * input.refPrice,
+    message: `Ordem ${input.side === 'buy' ? 'compra' : 'venda'} enviada na Bybit (#${orderId}).`,
+  };
+}
+
+async function placeOkxOrder(input: SpotMarketOrderInput): Promise<SpotMarketOrderResult> {
+  if (!input.cred.passphrase) {
+    return { ok: false, exchangeId: 'okx', side: input.side, message: 'OKX exige Passphrase.' };
+  }
+  const [base, quote] = input.symbol.split('/');
+  const instId = `${base}-${quote}`;
+  const pathUrl = '/api/v5/trade/order';
+  const bodyObj =
+    input.side === 'buy'
+      ? {
+          instId,
+          tdMode: 'cash',
+          side: 'buy',
+          ordType: 'market',
+          tgtCcy: 'quote_ccy',
+          sz: roundStep(input.quoteAmountUsdt ?? 0, 2),
+        }
+      : {
+          instId,
+          tdMode: 'cash',
+          side: 'sell',
+          ordType: 'market',
+          tgtCcy: 'base_ccy',
+          sz: roundStep(input.baseQty ?? 0, qtyDecimalsForPrice(input.refPrice)),
+        };
+  const body = JSON.stringify(bodyObj);
+  const ts = new Date().toISOString();
+  const sign = crypto
+    .createHmac('sha256', input.cred.apiSecret)
+    .update(`${ts}POST${pathUrl}${body}`)
+    .digest('base64');
+
+  const { status, data } = await fetchJsonSafe(`https://www.okx.com${pathUrl}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'OK-ACCESS-KEY': input.cred.apiKey,
+      'OK-ACCESS-SIGN': sign,
+      'OK-ACCESS-TIMESTAMP': ts,
+      'OK-ACCESS-PASSPHRASE': input.cred.passphrase,
+    },
+    body,
+  });
+
+  const row = Array.isArray(data?.data) ? data.data[0] : null;
+  if (status !== 200 || data?.code !== '0' || !row?.ordId || (row.sCode && row.sCode !== '0')) {
+    const msg =
+      typeof row?.sMsg === 'string' && row.sMsg
+        ? row.sMsg
+        : typeof data?.msg === 'string' && data.msg
+          ? data.msg
+          : `HTTP ${status}`;
+    return { ok: false, exchangeId: 'okx', side: input.side, message: `OKX recusou a ordem: ${msg}` };
+  }
+
+  const orderId = String(row.ordId);
+  const estQty =
+    input.side === 'buy'
+      ? input.refPrice > 0
+        ? (input.quoteAmountUsdt ?? 0) / input.refPrice
+        : undefined
+      : input.baseQty;
+  return {
+    ok: true,
+    exchangeId: 'okx',
+    side: input.side,
+    orderId,
+    executedQty: estQty,
+    avgPrice: input.refPrice,
+    quoteAmount: input.side === 'buy' ? input.quoteAmountUsdt : (estQty ?? 0) * input.refPrice,
+    message: `Ordem ${input.side === 'buy' ? 'compra' : 'venda'} enviada na OKX (#${orderId}).`,
+  };
+}
+
+async function placeKuCoinOrder(input: SpotMarketOrderInput): Promise<SpotMarketOrderResult> {
+  if (!input.cred.passphrase) {
+    return { ok: false, exchangeId: 'kucoin', side: input.side, message: 'KuCoin exige Passphrase.' };
+  }
+  const [base, quote] = input.symbol.split('/');
+  const pair = `${base}-${quote}`;
+  const pathUrl = '/api/v1/orders';
+  const bodyObj =
+    input.side === 'buy'
+      ? {
+          clientOid: crypto.randomUUID(),
+          side: 'buy',
+          symbol: pair,
+          type: 'market',
+          funds: roundStep(input.quoteAmountUsdt ?? 0, 2),
+        }
+      : {
+          clientOid: crypto.randomUUID(),
+          side: 'sell',
+          symbol: pair,
+          type: 'market',
+          size: roundStep(input.baseQty ?? 0, qtyDecimalsForPrice(input.refPrice)),
+        };
+  const body = JSON.stringify(bodyObj);
+  const ts = Date.now().toString();
+  const sign = crypto
+    .createHmac('sha256', input.cred.apiSecret)
+    .update(`${ts}POST${pathUrl}${body}`)
+    .digest('base64');
+  const passSign = crypto.createHmac('sha256', input.cred.apiSecret).update(input.cred.passphrase).digest('base64');
+
+  const { status, data } = await fetchJsonSafe(`https://api.kucoin.com${pathUrl}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'KC-API-KEY': input.cred.apiKey,
+      'KC-API-SIGN': sign,
+      'KC-API-TIMESTAMP': ts,
+      'KC-API-PASSPHRASE': passSign,
+      'KC-API-KEY-VERSION': '2',
+    },
+    body,
+  });
+  if (status !== 200 || data?.code !== '200000' || !data?.data?.orderId) {
+    const msg = typeof data?.msg === 'string' ? data.msg : `HTTP ${status}`;
+    return { ok: false, exchangeId: 'kucoin', side: input.side, message: `KuCoin recusou a ordem: ${msg}` };
+  }
+  const orderId = String(data.data.orderId);
+  const estQty =
+    input.side === 'buy'
+      ? input.refPrice > 0
+        ? (input.quoteAmountUsdt ?? 0) / input.refPrice
+        : undefined
+      : input.baseQty;
+  return {
+    ok: true,
+    exchangeId: 'kucoin',
+    side: input.side,
+    orderId,
+    executedQty: estQty,
+    avgPrice: input.refPrice,
+    quoteAmount: input.side === 'buy' ? input.quoteAmountUsdt : (estQty ?? 0) * input.refPrice,
+    message: `Ordem ${input.side === 'buy' ? 'compra' : 'venda'} enviada na KuCoin (#${orderId}).`,
+  };
+}
+
+async function placeGateOrder(input: SpotMarketOrderInput): Promise<SpotMarketOrderResult> {
+  const [base, quote] = input.symbol.split('/');
+  const pair = `${base}_${quote}`;
+  const pathUrl = '/api/v4/spot/orders';
+  const bodyObj = {
+    currency_pair: pair,
+    type: 'market',
+    side: input.side,
+    time_in_force: 'ioc',
+    amount:
+      input.side === 'buy'
+        ? roundStep(input.quoteAmountUsdt ?? 0, 2)
+        : roundStep(input.baseQty ?? 0, qtyDecimalsForPrice(input.refPrice)),
+  };
+  const body = JSON.stringify(bodyObj);
+  const ts = Math.floor(Date.now() / 1000).toString();
+  const bodyHash = crypto.createHash('sha512').update(body).digest('hex');
+  const sign = crypto
+    .createHmac('sha512', input.cred.apiSecret)
+    .update(`POST\n${pathUrl}\n\n${bodyHash}\n${ts}`)
+    .digest('hex');
+
+  const { status, data } = await fetchJsonSafe(`https://api.gateio.ws${pathUrl}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      KEY: input.cred.apiKey,
+      Timestamp: ts,
+      SIGN: sign,
+    },
+    body,
+  });
+  if ((status !== 200 && status !== 201) || !data?.id) {
+    const msg = typeof data?.message === 'string' ? data.message : `HTTP ${status}`;
+    return { ok: false, exchangeId: 'gate', side: input.side, message: `Gate.io recusou a ordem: ${msg}` };
+  }
+  const orderId = String(data.id);
+  const executedQty = Number(data.filled_amount) || undefined;
+  const quoteAmount = Number(data.filled_total) || undefined;
+  const avgPrice = executedQty && quoteAmount ? quoteAmount / executedQty : Number(data.avg_deal_price) || input.refPrice;
+  return {
+    ok: true,
+    exchangeId: 'gate',
+    side: input.side,
+    orderId,
+    executedQty,
+    avgPrice,
+    quoteAmount,
+    message: `Ordem ${input.side === 'buy' ? 'compra' : 'venda'} enviada na Gate.io (#${orderId}).`,
+  };
+}
+
+async function placeMexcOrder(input: SpotMarketOrderInput): Promise<SpotMarketOrderResult> {
+  const [base, quote] = input.symbol.split('/');
+  const pair = `${base}${quote}`;
+  const ts = Date.now();
+  const params = new URLSearchParams({
+    symbol: pair,
+    side: input.side.toUpperCase(),
+    type: 'MARKET',
+    timestamp: String(ts),
+    recvWindow: '10000',
+  });
+  if (input.side === 'buy') {
+    params.set('quoteOrderQty', roundStep(input.quoteAmountUsdt ?? 0, 2));
+  } else {
+    params.set('quantity', roundStep(input.baseQty ?? 0, qtyDecimalsForPrice(input.refPrice)));
+  }
+  const query = params.toString();
+  const sig = crypto.createHmac('sha256', input.cred.apiSecret).update(query).digest('hex');
+  const { status, data } = await fetchJsonSafe(`https://api.mexc.com/api/v3/order?${query}&signature=${sig}`, {
+    method: 'POST',
+    headers: { 'X-MEXC-APIKEY': input.cred.apiKey },
+  });
+  if (status !== 200 || !data?.orderId) {
+    const msg = typeof data?.msg === 'string' ? data.msg : `HTTP ${status}`;
+    return { ok: false, exchangeId: 'mexc', side: input.side, message: `MEXC recusou a ordem: ${msg}` };
+  }
+  const orderId = String(data.orderId);
+  const estQty =
+    input.side === 'buy'
+      ? input.refPrice > 0
+        ? (input.quoteAmountUsdt ?? 0) / input.refPrice
+        : undefined
+      : input.baseQty;
+  return {
+    ok: true,
+    exchangeId: 'mexc',
+    side: input.side,
+    orderId,
+    executedQty: Number(data.executedQty) || estQty,
+    avgPrice: Number(data.price) || input.refPrice,
+    quoteAmount: Number(data.cummulativeQuoteQty) || input.quoteAmountUsdt,
+    message: `Ordem ${input.side === 'buy' ? 'compra' : 'venda'} enviada na MEXC (#${orderId}).`,
+  };
+}
+
+async function placeBitgetOrder(input: SpotMarketOrderInput): Promise<SpotMarketOrderResult> {
+  if (!input.cred.passphrase) {
+    return { ok: false, exchangeId: 'bitget', side: input.side, message: 'Bitget exige Passphrase.' };
+  }
+  const [base, quote] = input.symbol.split('/');
+  const pair = `${base}${quote}`;
+  const pathUrl = '/api/v2/spot/trade/place-order';
+  const bodyObj = {
+    symbol: pair,
+    side: input.side,
+    orderType: 'market',
+    force: 'gtc',
+    size:
+      input.side === 'buy'
+        ? roundStep(input.quoteAmountUsdt ?? 0, 2)
+        : roundStep(input.baseQty ?? 0, qtyDecimalsForPrice(input.refPrice)),
+  };
+  const body = JSON.stringify(bodyObj);
+  const ts = Date.now().toString();
+  const sign = crypto
+    .createHmac('sha256', input.cred.apiSecret)
+    .update(`${ts}POST${pathUrl}${body}`)
+    .digest('base64');
+
+  const { status, data } = await fetchJsonSafe(`https://api.bitget.com${pathUrl}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'ACCESS-KEY': input.cred.apiKey,
+      'ACCESS-SIGN': sign,
+      'ACCESS-TIMESTAMP': ts,
+      'ACCESS-PASSPHRASE': input.cred.passphrase,
+    },
+    body,
+  });
+  if (status !== 200 || data?.code !== '00000' || !data?.data?.orderId) {
+    const msg = typeof data?.msg === 'string' ? data.msg : `HTTP ${status}`;
+    return { ok: false, exchangeId: 'bitget', side: input.side, message: `Bitget recusou a ordem: ${msg}` };
+  }
+  const orderId = String(data.data.orderId);
+  const estQty =
+    input.side === 'buy'
+      ? input.refPrice > 0
+        ? (input.quoteAmountUsdt ?? 0) / input.refPrice
+        : undefined
+      : input.baseQty;
+  return {
+    ok: true,
+    exchangeId: 'bitget',
+    side: input.side,
+    orderId,
+    executedQty: estQty,
+    avgPrice: input.refPrice,
+    quoteAmount: input.side === 'buy' ? input.quoteAmountUsdt : (estQty ?? 0) * input.refPrice,
+    message: `Ordem ${input.side === 'buy' ? 'compra' : 'venda'} enviada na Bitget (#${orderId}).`,
+  };
+}
+
+export async function placeSpotMarketOrder(input: SpotMarketOrderInput): Promise<SpotMarketOrderResult> {
+  try {
+    switch (input.cred.exchangeId) {
+      case 'binance':
+        return await placeBinanceOrder(input);
+      case 'bybit':
+        return await placeBybitOrder(input);
+      case 'okx':
+        return await placeOkxOrder(input);
+      case 'kucoin':
+        return await placeKuCoinOrder(input);
+      case 'gate':
+        return await placeGateOrder(input);
+      case 'mexc':
+        return await placeMexcOrder(input);
+      case 'bitget':
+        return await placeBitgetOrder(input);
+      default:
+        return {
+          ok: false,
+          exchangeId: input.cred.exchangeId,
+          side: input.side,
+          message: `Execução automática via API ainda não suportada para ${input.cred.exchangeId.toUpperCase()}.`,
+        };
+    }
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'erro de rede';
+    return {
+      ok: false,
+      exchangeId: input.cred.exchangeId,
+      side: input.side,
+      message: `Falha ao enviar ordem na ${input.cred.exchangeId.toUpperCase()} (${rawMsg}).`,
+    };
+  }
+}

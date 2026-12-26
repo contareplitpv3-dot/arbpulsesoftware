@@ -50,7 +50,7 @@ export function HistoryView({ trades, currency, usdToBrl, onClearHistory }: Hist
           t.totalSlippagePct.toFixed(2),
           t.totalFeesUsdt.toFixed(2),
           t.netProfitUsdt.toFixed(2),
-          'Semiautomática',
+          t.mode === 'live_api' ? (t.status === 'partial' ? 'Real API (Parcial)' : 'Real API') : 'Simulada',
         ]
           .map(escapeCsvCell)
           .join(',')
@@ -196,8 +196,21 @@ export function HistoryView({ trades, currency, usdToBrl, onClearHistory }: Hist
                     >
                       {formatMoney(t.netProfitUsdt, currency, usdToBrl, { signed: true })}
                     </td>
-                    <td className="py-3 pl-3 pr-4 whitespace-nowrap text-center text-xs text-[#A1A1B5]">
-                      Semiautomática
+                    <td className="py-3 pl-3 pr-4 whitespace-nowrap text-center text-xs">
+                      {t.mode === 'live_api' ? (
+                        <span
+                          className={
+                            t.status === 'partial'
+                              ? 'font-semibold text-[#FCD34D]'
+                              : 'font-semibold text-[#10F598]'
+                          }
+                          title={t.note || (t.buyOrderId ? `Ordem #${t.buyOrderId}` : undefined)}
+                        >
+                          {t.status === 'partial' ? 'Real (Parcial)' : 'Real (API)'}
+                        </span>
+                      ) : (
+                        <span className="text-[#A1A1B5]">Simulada</span>
+                      )}
                     </td>
                   </tr>
                 ))

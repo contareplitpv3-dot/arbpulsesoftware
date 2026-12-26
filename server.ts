@@ -2,8 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
-import { ALLOWED_EXCHANGE_IDS, exchangeService } from './src/server/exchangeService';
+import { ALLOWED_EXCHANGE_IDS, exchangeService } from './src/server/exchangeService.ts';
 import {
   authenticateUser,
   checkRateLimit,
@@ -12,7 +11,7 @@ import {
   registerUser,
   revokeToken,
   type PublicUser,
-} from './src/server/authService';
+} from './src/server/authService.ts';
 import {
   deleteCredential,
   getCredential,
@@ -21,19 +20,21 @@ import {
   updateCredentialTestResult,
   upsertCredential,
   type CredentialRow,
-} from './src/server/db';
+} from './src/server/db.ts';
 import {
   decryptSecret,
   encryptSecret,
   isEncryptionKeyPersistent,
   maskApiKey,
-} from './src/server/cryptoVault';
+} from './src/server/cryptoVault.ts';
 import {
   LIVE_TEST_SUPPORTED_EXCHANGES,
+  LIVE_TRADE_SUPPORTED_EXCHANGES,
   PASSPHRASE_EXCHANGES,
+  placeSpotMarketOrder,
   testExchangeConnection,
-} from './src/server/exchangeConnector';
-import type { ExchangeCredentialMeta, ExchangeId } from './src/types/arbitrage';
+} from './src/server/exchangeConnector.ts';
+import type { ExchangeCredentialMeta, ExchangeId, ExecutedTrade } from './src/types/arbitrage.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -148,6 +149,7 @@ async function startServer() {
       sessionSecretConfigured: Boolean(process.env.SESSION_SECRET?.trim()),
       publicServerIp: rawIp || null,
       liveTestSupportedExchanges: Array.from(LIVE_TEST_SUPPORTED_EXCHANGES),
+      liveTradeSupportedExchanges: Array.from(LIVE_TRADE_SUPPORTED_EXCHANGES),
       passphraseExchanges: Array.from(PASSPHRASE_EXCHANGES),
     });
   });
@@ -338,7 +340,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/market/orderbook', (req, res) => {
+  app.get('/api/market/orderbook', async (req, res) => {
     const symbol = String(req.query.symbol ?? '').toUpperCase().trim();
     const buyExchange = String(req.query.buyExchange ?? '').toLowerCase().trim() as ExchangeId;
     const sellExchange = String(req.query.sellExchange ?? '').toLowerCase().trim() as ExchangeId;
@@ -352,12 +354,177 @@ async function startServer() {
       return;
     }
 
-    const book = exchangeService.getOrderBookForPair(symbol, buyExchange, sellExchange);
+    const book = await exchangeService.getLiveOrderBookForPair(symbol, buyExchange, sellExchange);
     if (!book) {
-      res.status(404).json({ error: 'Order book não encontrado para este par.' });
+      res.status(502).json({ error: 'Não foi possível carregar o order book real das corretoras agora.' });
       return;
     }
     res.json(book);
+  });
+
+  // Real authenticated spot arbitrage execution (Buy leg + Sell leg using encrypted server-side keys)
+  app.post('/api/trade/execute-live', async (req, res) => {
+    const user = requireAuth(req, res);
+    if (!user) return;
+
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkRateLimit(`live-trade:${user.id}:${ip}`)) {
+      res.status(429).json({ error: 'Muitas ordens enviadas em sequência. Aguarde alguns minutos.' });
+      return;
+    }
+
+    if (req.body?.confirmLive !== true) {
+      res.status(400).json({ error: 'Confirmação explícita obrigatória para operação real.' });
+      return;
+    }
+
+    const symbol = String(req.body?.symbol ?? '').toUpperCase().trim();
+    const buyExchange = String(req.body?.buyExchange ?? '').toLowerCase().trim() as ExchangeId;
+    const sellExchange = String(req.body?.sellExchange ?? '').toLowerCase().trim() as ExchangeId;
+    const capitalUsdt = Number(req.body?.capitalUsdt);
+    const network = typeof req.body?.network === 'string' ? req.body.network.slice(0, 24) : 'SPOT';
+
+    if (!SYMBOL_REGEX.test(symbol)) {
+      res.status(400).json({ error: 'Par inválido.' });
+      return;
+    }
+    if (!ALLOWED_EXCHANGE_IDS.has(buyExchange) || !ALLOWED_EXCHANGE_IDS.has(sellExchange)) {
+      res.status(400).json({ error: 'Corretora inválida.' });
+      return;
+    }
+    if (buyExchange === sellExchange) {
+      res.status(400).json({ error: 'Compra e venda precisam ser em corretoras diferentes.' });
+      return;
+    }
+    if (!Number.isFinite(capitalUsdt) || capitalUsdt < 5 || capitalUsdt > 50000) {
+      res.status(400).json({ error: 'Capital deve estar entre $5 e $50.000 USDT.' });
+      return;
+    }
+    if (!LIVE_TRADE_SUPPORTED_EXCHANGES.has(buyExchange) || !LIVE_TRADE_SUPPORTED_EXCHANGES.has(sellExchange)) {
+      res.status(400).json({
+        error: `Execução real via API suportada para: ${Array.from(LIVE_TRADE_SUPPORTED_EXCHANGES).join(', ').toUpperCase()}.`,
+      });
+      return;
+    }
+
+    const buyRow = getCredential(user.id, buyExchange);
+    const sellRow = getCredential(user.id, sellExchange);
+    if (!buyRow || !sellRow) {
+      res.status(400).json({
+        error: !buyRow && !sellRow
+          ? `Conecte suas chaves de API da ${buyExchange.toUpperCase()} e da ${sellExchange.toUpperCase()} na aba Corretoras.`
+          : !buyRow
+            ? `Conecte sua chave de API da ${buyExchange.toUpperCase()} na aba Corretoras.`
+            : `Conecte sua chave de API da ${sellExchange.toUpperCase()} na aba Corretoras.`,
+      });
+      return;
+    }
+
+    let buyCred: { apiKey: string; apiSecret: string; passphrase: string | null };
+    let sellCred: { apiKey: string; apiSecret: string; passphrase: string | null };
+    try {
+      buyCred = {
+        apiKey: decryptSecret(buyRow.api_key_enc),
+        apiSecret: decryptSecret(buyRow.api_secret_enc),
+        passphrase: buyRow.passphrase_enc ? decryptSecret(buyRow.passphrase_enc) : null,
+      };
+      sellCred = {
+        apiKey: decryptSecret(sellRow.api_key_enc),
+        apiSecret: decryptSecret(sellRow.api_secret_enc),
+        passphrase: sellRow.passphrase_enc ? decryptSecret(sellRow.passphrase_enc) : null,
+      };
+    } catch {
+      res.status(500).json({
+        error: 'Falha ao descriptografar chaves. Verifique CREDENTIALS_ENCRYPTION_KEY no servidor.',
+      });
+      return;
+    }
+
+    // Fetch fresh real order books immediately before firing real market orders
+    const liveBook = await exchangeService.getLiveOrderBookForPair(symbol, buyExchange, sellExchange);
+    if (!liveBook || liveBook.buyBook.length === 0 || liveBook.sellBook.length === 0) {
+      res.status(502).json({ error: 'Order book real indisponível agora para validar o preço.' });
+      return;
+    }
+
+    const buyRefPrice = liveBook.buyBook[0].price;
+    const sellRefPrice = liveBook.sellBook[0].price;
+
+    // Leg 1: real MARKET BUY on buyExchange
+    const buyOrder = await placeSpotMarketOrder({
+      cred: { exchangeId: buyExchange, ...buyCred },
+      symbol,
+      side: 'buy',
+      quoteAmountUsdt: capitalUsdt,
+      refPrice: buyRefPrice,
+    });
+
+    if (!buyOrder.ok) {
+      res.status(400).json({
+        ok: false,
+        status: 'failed',
+        message: buyOrder.message,
+        buyOrder,
+      });
+      return;
+    }
+
+    const qtyToSell =
+      buyOrder.executedQty && buyOrder.executedQty > 0
+        ? buyOrder.executedQty
+        : capitalUsdt / (buyOrder.avgPrice || buyRefPrice);
+
+    // Leg 2: real MARKET SELL on sellExchange (requires base asset balance already held on sellExchange)
+    const sellOrder = await placeSpotMarketOrder({
+      cred: { exchangeId: sellExchange, ...sellCred },
+      symbol,
+      side: 'sell',
+      baseQty: qtyToSell,
+      refPrice: sellRefPrice,
+    });
+
+    const buyAvg = buyOrder.avgPrice || buyRefPrice;
+    const sellAvg = sellOrder.avgPrice || sellRefPrice;
+    const grossSpreadPct = buyAvg > 0 ? ((sellAvg - buyAvg) / buyAvg) * 100 : 0;
+    const actualBuyQuote = buyOrder.quoteAmount || capitalUsdt;
+    const actualSellQuote = sellOrder.ok ? (sellOrder.quoteAmount || qtyToSell * sellAvg) : 0;
+    const estFeesUsdt = actualBuyQuote * 0.002 + (sellOrder.ok ? actualSellQuote * 0.002 : 0);
+    const netProfitUsdt = sellOrder.ok ? actualSellQuote - actualBuyQuote - estFeesUsdt : -estFeesUsdt;
+
+    const trade: ExecutedTrade = {
+      id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: Date.now(),
+      symbol,
+      buyExchange,
+      sellExchange,
+      capitalUsdt: actualBuyQuote,
+      grossSpreadPct,
+      effectiveSpreadPct: grossSpreadPct,
+      totalSlippagePct: 0,
+      totalFeesUsdt: estFeesUsdt,
+      netProfitUsdt,
+      roiPct: actualBuyQuote > 0 ? (netProfitUsdt / actualBuyQuote) * 100 : 0,
+      network,
+      origin: 'manual',
+      mode: 'live_api',
+      status: sellOrder.ok ? 'completed' : 'partial',
+      buyOrderId: buyOrder.orderId,
+      sellOrderId: sellOrder.orderId,
+      note: sellOrder.ok
+        ? 'Duas pontas enviadas via API real.'
+        : `Compra executada (${buyOrder.orderId}), mas venda falhou: ${sellOrder.message}`,
+    };
+
+    res.json({
+      ok: sellOrder.ok,
+      status: sellOrder.ok ? 'completed' : 'partial',
+      message: sellOrder.ok
+        ? 'Operação real enviada nas duas corretoras!'
+        : `Atenção: compra executada na ${buyExchange.toUpperCase()} (#${buyOrder.orderId}), mas a venda na ${sellExchange.toUpperCase()} falhou: ${sellOrder.message}`,
+      buyOrder,
+      sellOrder,
+      trade,
+    });
   });
 
   app.post('/api/exchanges/ping/:id', async (req, res) => {
@@ -376,13 +543,15 @@ async function startServer() {
 
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    const distPath =
+      path.basename(__dirname) === 'dist' ? __dirname : path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));

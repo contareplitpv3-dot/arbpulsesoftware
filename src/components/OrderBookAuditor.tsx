@@ -1,9 +1,21 @@
-import { useEffect, useMemo } from 'react';
-import { ArrowRight, CheckCircle2, AlertTriangle, X, Play } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Loader2,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  X,
+  Zap,
+} from 'lucide-react';
 import type {
   ArbitrageOpportunity,
+  ExchangeCredentialMeta,
   ExchangeId,
   ExchangeInfo,
+  OrderBookLevel,
   QuoteCurrency,
 } from '../types/arbitrage';
 import {
@@ -19,26 +31,47 @@ import { AssetLogo } from './AssetLogo';
 interface OrderBookAuditorProps {
   opportunity: ArbitrageOpportunity;
   exchangesMap: Map<ExchangeId, ExchangeInfo>;
+  credentialsMap: Partial<Record<ExchangeId, ExchangeCredentialMeta>>;
+  liveTradeSupported: ExchangeId[];
   capitalUsdt: number;
   onChangeCapital: (capital: number) => void;
   currency: QuoteCurrency;
   usdToBrl: number;
   onClose: () => void;
-  onExecute: (opp: ArbitrageOpportunity, capitalUsdt: number) => void;
+  onExecute: (opp: ArbitrageOpportunity, capitalUsdt: number, mode: 'paper' | 'live_api') => void;
+  onOpenConnect: (exchangeId: ExchangeId) => void;
 }
 
 const PRESET_AMOUNTS = [50, 80, 100, 250, 500, 650, 1000];
 
+interface LiveBookPayload {
+  buyBook: OrderBookLevel[];
+  sellBook: OrderBookLevel[];
+  grossSpreadPct: number;
+  buySource: 'live_api' | 'hybrid_book';
+  sellSource: 'live_api' | 'hybrid_book';
+  feedSource: 'live_api' | 'hybrid_book';
+  timestamp: number;
+}
+
 export function OrderBookAuditor({
   opportunity,
   exchangesMap,
+  credentialsMap,
+  liveTradeSupported,
   capitalUsdt,
   onChangeCapital,
   currency,
   usdToBrl,
   onClose,
   onExecute,
+  onOpenConnect,
 }: OrderBookAuditorProps) {
+  const [liveBook, setLiveBook] = useState<LiveBookPayload | null>(null);
+  const [bookLoading, setBookLoading] = useState<boolean>(true);
+  const [bookError, setBookError] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState<number>(0);
+
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -46,6 +79,53 @@ export function OrderBookAuditor({
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
   }, [onClose]);
+
+  // Fetch REAL Level-2 order books directly from both exchanges every 2.5s
+  useEffect(() => {
+    let cancelled = false;
+    let first = true;
+
+    const loadBook = async () => {
+      if (first) setBookLoading(true);
+      try {
+        const params = new URLSearchParams({
+          symbol: opportunity.symbol,
+          buyExchange: opportunity.buyExchange,
+          sellExchange: opportunity.sellExchange,
+        });
+        const res = await fetch(`/api/market/orderbook?${params.toString()}`);
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || `HTTP ${res.status}`);
+        }
+        const data = (await res.json()) as LiveBookPayload;
+        if (!cancelled) {
+          setLiveBook(data);
+          setBookError(null);
+          setBookLoading(false);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setBookError(err instanceof Error ? err.message : 'Erro ao consultar book real.');
+          setBookLoading(false);
+        }
+      }
+      first = false;
+    };
+
+    void loadBook();
+    const timer = setInterval(() => void loadBook(), 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [opportunity.symbol, opportunity.buyExchange, opportunity.sellExchange, refreshTick]);
+
+  const effectiveBuyBook = liveBook && liveBook.buyBook.length > 0 ? liveBook.buyBook : opportunity.buyBook;
+  const effectiveSellBook = liveBook && liveBook.sellBook.length > 0 ? liveBook.sellBook : opportunity.sellBook;
+  const isRealBookReady = Boolean(
+    liveBook && liveBook.buySource === 'live_api' && liveBook.sellSource === 'live_api' && liveBook.buyBook.length > 0 && liveBook.sellBook.length > 0
+  );
 
   const buyEx = exchangesMap.get(opportunity.buyExchange);
   const sellEx = exchangesMap.get(opportunity.sellExchange);
@@ -56,25 +136,25 @@ export function OrderBookAuditor({
     () =>
       sweepOrderBook({
         capitalUsdt,
-        buyAsks: opportunity.buyBook,
-        sellBids: opportunity.sellBook,
+        buyAsks: effectiveBuyBook,
+        sellBids: effectiveSellBook,
         buyFeePct,
         sellFeePct,
         networkFeeUsdt: opportunity.network.feeUsdt,
       }),
-    [capitalUsdt, opportunity.buyBook, opportunity.sellBook, buyFeePct, sellFeePct, opportunity.network.feeUsdt]
+    [capitalUsdt, effectiveBuyBook, effectiveSellBook, buyFeePct, sellFeePct, opportunity.network.feeUsdt]
   );
 
   const profitCurve = useMemo(
     () =>
       buildProfitCurve({
-        buyAsks: opportunity.buyBook,
-        sellBids: opportunity.sellBook,
+        buyAsks: effectiveBuyBook,
+        sellBids: effectiveSellBook,
         buyFeePct,
         sellFeePct,
         networkFeeUsdt: opportunity.network.feeUsdt,
       }),
-    [opportunity.buyBook, opportunity.sellBook, buyFeePct, sellFeePct, opportunity.network.feeUsdt]
+    [effectiveBuyBook, effectiveSellBook, buyFeePct, sellFeePct, opportunity.network.feeUsdt]
   );
 
   const optimal = useMemo(() => findOptimalCapital(profitCurve), [profitCurve]);
@@ -102,9 +182,15 @@ export function OrderBookAuditor({
   }, [profitCurve]);
 
   const isProfitable = audit.netProfitUsdt > 0;
-  const maxBookAskQuote = Math.max(...opportunity.buyBook.map((l) => l.totalQuote), 1);
-  const maxBookBidQuote = Math.max(...opportunity.sellBook.map((l) => l.totalQuote), 1);
+  const maxBookAskQuote = Math.max(...effectiveBuyBook.map((l) => l.totalQuote), 1);
+  const maxBookBidQuote = Math.max(...effectiveSellBook.map((l) => l.totalQuote), 1);
   const networkOpen = opportunity.network.status === 'open';
+
+  const hasBuyCred = Boolean(credentialsMap[opportunity.buyExchange]);
+  const hasSellCred = Boolean(credentialsMap[opportunity.sellExchange]);
+  const supportsLiveBuy = liveTradeSupported.includes(opportunity.buyExchange);
+  const supportsLiveSell = liveTradeSupported.includes(opportunity.sellExchange);
+  const canExecuteLive = hasBuyCred && hasSellCred && supportsLiveBuy && supportsLiveSell;
 
   const buyConsumedMap = useMemo(() => {
     const map = new Map<number, number>();
@@ -119,6 +205,19 @@ export function OrderBookAuditor({
   }, [audit.sellLevelsConsumed]);
 
   const displayCapital = currency === 'BRL' ? Math.round(capitalUsdt * usdToBrl) : capitalUsdt;
+
+  const hydratedOpp: ArbitrageOpportunity = useMemo(
+    () => ({
+      ...opportunity,
+      buyBook: effectiveBuyBook,
+      sellBook: effectiveSellBook,
+      buyPrice: effectiveBuyBook[0]?.price ?? opportunity.buyPrice,
+      sellPrice: effectiveSellBook[0]?.price ?? opportunity.sellPrice,
+      grossSpreadPct: isRealBookReady && liveBook ? liveBook.grossSpreadPct : opportunity.grossSpreadPct,
+      feedSource: isRealBookReady ? 'live_api' : opportunity.feedSource,
+    }),
+    [opportunity, effectiveBuyBook, effectiveSellBook, isRealBookReady, liveBook]
+  );
 
   return (
     <div
@@ -150,18 +249,62 @@ export function OrderBookAuditor({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar auditor"
-            className="p-2 rounded-lg text-[#A1A1B5] hover:text-[#F5F5FA] hover:bg-[#1B1B29] transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setRefreshTick((t) => t + 1)}
+              aria-label="Atualizar order book real"
+              title="Atualizar book agora"
+              className="p-2 rounded-lg text-[#A1A1B5] hover:text-[#F5F5FA] hover:bg-[#1B1B29] transition-colors cursor-pointer"
+            >
+              <RefreshCw className={`w-4 h-4 ${bookLoading ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar auditor"
+              className="p-2 rounded-lg text-[#A1A1B5] hover:text-[#F5F5FA] hover:bg-[#1B1B29] transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto p-5 flex flex-col gap-5">
+          {/* Live Order Book Source Notice */}
+          <div
+            className={`rounded-xl px-3 py-2 text-[11px] font-medium flex items-center justify-between gap-2 border ${
+              isRealBookReady
+                ? 'bg-[#081912] border-[#10F598]/30 text-[#6CFAC0]'
+                : bookLoading
+                  ? 'bg-[#12121C] border-[#26263A] text-[#A1A1B5]'
+                  : 'bg-[#1E150B] border-[#F59E0B]/35 text-[#FCD34D]'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {bookLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : isRealBookReady ? (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="truncate">
+                {bookLoading
+                  ? 'Consultando order book real nas corretoras...'
+                  : isRealBookReady
+                    ? `Order book REAL ao vivo (${buyEx?.shortName} + ${sellEx?.shortName}) · 20 níveis`
+                    : bookError || 'Book parcial — uma das corretoras não respondeu agora.'}
+              </span>
+            </div>
+            {liveBook && (
+              <span className="tabular-nums opacity-80 shrink-0">
+                {new Date(liveBook.timestamp).toLocaleTimeString('pt-BR')}
+              </span>
+            )}
+          </div>
+
           {/* Centered Primary Result Banner */}
           <div
             className={`rounded-2xl p-4 border text-center flex flex-col items-center gap-2 ${
@@ -171,7 +314,7 @@ export function OrderBookAuditor({
             }`}
           >
             <div className="text-xs text-[#A1A1B5]">
-              {isProfitable ? 'Lucro líquido estimado após varredura' : 'Prejuízo líquido estimado após slippage'}
+              {isProfitable ? 'Lucro líquido estimado após varredura' : 'Prejuízo líquido estimado após taxas e book'}
             </div>
             <div
               className={`tabular-nums text-3xl font-bold tracking-tight ${
@@ -200,7 +343,7 @@ export function OrderBookAuditor({
                 <AlertTriangle className="w-3.5 h-3.5" />
               )}
               <span>
-                {networkOpen ? `Rede ok (~${opportunity.network.estimatedMinutes} min)` : 'Rede congestionada'}
+                {networkOpen ? `Rede ${opportunity.network.network} (~${opportunity.network.estimatedMinutes} min)` : 'Rede congestionada'}
               </span>
             </div>
           </div>
@@ -334,24 +477,6 @@ export function OrderBookAuditor({
                 );
               })}
             </svg>
-            <div className="relative h-4 mt-1 text-[11px] font-medium tabular-nums text-[#6E6E85]">
-              {[50, 500, 1000, 2500].map((targetCap, idx) => {
-                const match = curveSvg.pts.find((item) => item.p.capitalUsdt === targetCap);
-                if (!match) return null;
-                const leftPct = (match.x / curveSvg.W) * 100;
-                const translate =
-                  idx === 0 ? 'translate-x-0' : idx === 3 ? '-translate-x-full' : '-translate-x-1/2';
-                return (
-                  <span
-                    key={targetCap}
-                    style={{ left: `${leftPct.toFixed(1)}%` }}
-                    className={`absolute top-0 whitespace-nowrap ${translate}`}
-                  >
-                    {formatMoney(targetCap, currency, usdToBrl, { decimals: 0 })}
-                  </span>
-                );
-              })}
-            </div>
           </div>
 
           {/* Detailed Cost Breakdown */}
@@ -400,20 +525,19 @@ export function OrderBookAuditor({
             </div>
           )}
 
-          {/* Side-by-Side Order Book Depth */}
+          {/* Side-by-Side Real Order Book Depth */}
           <div className="border-t border-[#1E1E2E] pt-4">
             <div className="text-xs font-semibold text-[#F5F5FA] mb-3">
-              Profundidade varrida do order book
+              Profundidade real do order book
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {/* Buy Book (Asks) */}
               <div>
                 <div className="flex items-center justify-between text-[11px] text-[#A1A1B5] mb-1.5 pb-1 border-b border-[#1E1E2E]">
                   <span>Compra · {buyEx?.shortName}</span>
                   <span>Volume</span>
                 </div>
                 <div className="flex flex-col gap-1">
-                  {opportunity.buyBook.slice(0, 6).map((lvl, idx) => {
+                  {effectiveBuyBook.slice(0, 8).map((lvl, idx) => {
                     const pctWidth = Math.min(100, (lvl.totalQuote / maxBookAskQuote) * 100);
                     const consumedPct = buyConsumedMap.get(lvl.price) ?? 0;
                     return (
@@ -436,17 +560,19 @@ export function OrderBookAuditor({
                       </div>
                     );
                   })}
+                  {effectiveBuyBook.length === 0 && (
+                    <div className="text-[11px] text-[#6E6E85] py-2 text-center">Sem níveis recebidos</div>
+                  )}
                 </div>
               </div>
 
-              {/* Sell Book (Bids) */}
               <div>
                 <div className="flex items-center justify-between text-[11px] text-[#A1A1B5] mb-1.5 pb-1 border-b border-[#1E1E2E]">
                   <span>Venda · {sellEx?.shortName}</span>
                   <span>Volume</span>
                 </div>
                 <div className="flex flex-col gap-1">
-                  {opportunity.sellBook.slice(0, 6).map((lvl, idx) => {
+                  {effectiveSellBook.slice(0, 8).map((lvl, idx) => {
                     const pctWidth = Math.min(100, (lvl.totalQuote / maxBookBidQuote) * 100);
                     const consumedPct = sellConsumedMap.get(lvl.price) ?? 0;
                     return (
@@ -469,36 +595,77 @@ export function OrderBookAuditor({
                       </div>
                     );
                   })}
+                  {effectiveSellBook.length === 0 && (
+                    <div className="text-[11px] text-[#6E6E85] py-2 text-center">Sem níveis recebidos</div>
+                  )}
                 </div>
               </div>
             </div>
-            <div className="text-[11px] text-[#6E6E85] mt-2">
-              Níveis destacados em laranja neon são consumidos automaticamente pelo capital informado.
-            </div>
           </div>
+
+          {/* API Key Connection Hints for Real Trading */}
+          {!canExecuteLive && (
+            <div className="rounded-xl bg-[#141420] border border-[#28283D] p-3 flex flex-col gap-2 text-xs text-[#A1A1B5]">
+              <div className="flex items-center gap-2 font-semibold text-[#F5F5FA]">
+                <ShieldAlert className="w-4 h-4 text-[#FF8A2B] shrink-0" />
+                <span>Para executar de verdade via API:</span>
+              </div>
+              {(!supportsLiveBuy || !supportsLiveSell) ? (
+                <p>
+                  Execução automática via API disponível para: <strong className="text-[#F5F5FA]">{liveTradeSupported.map((e) => e.toUpperCase()).join(', ')}</strong>.
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {!hasBuyCred && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenConnect(opportunity.buyExchange)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#FF6B00]/15 border border-[#FF6B00]/45 text-[#FF9E52] font-semibold cursor-pointer hover:bg-[#FF6B00]/25"
+                    >
+                      Conectar chave {buyEx?.name ?? opportunity.buyExchange}
+                    </button>
+                  )}
+                  {!hasSellCred && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenConnect(opportunity.sellExchange)}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#FF6B00]/15 border border-[#FF6B00]/45 text-[#FF9E52] font-semibold cursor-pointer hover:bg-[#FF6B00]/25"
+                    >
+                      Conectar chave {sellEx?.name ?? opportunity.sellExchange}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        {/* Sticky Drawer Footer Action */}
+        {/* Sticky Drawer Footer Actions */}
         <div className="p-4 border-t border-[#1E1E2E] bg-[#08080E] shrink-0 flex flex-col gap-2">
           <button
             type="button"
-            onClick={() => onExecute(opportunity, capitalUsdt)}
-            className={`w-full py-3 px-4 rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap ${
-              isProfitable
-                ? 'cyber-btn-neon'
-                : 'bg-[#222232] hover:bg-[#2C2C40] text-[#F5F5FA]'
-            }`}
+            disabled={!canExecuteLive || !isRealBookReady}
+            onClick={() => onExecute(hydratedOpp, capitalUsdt, 'live_api')}
+            className="w-full py-3 px-4 rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap cyber-btn-neon disabled:opacity-45 disabled:cursor-not-allowed"
           >
-            <Play className="w-4 h-4 fill-current" />
+            <Zap className="w-4 h-4 fill-current" />
             <span>
-              {isProfitable
-                ? `Executar com Book Auditado (${formatMoney(audit.netProfitUsdt, currency, usdToBrl, { signed: true })})`
-                : 'Executar mesmo com prejuízo estimado'}
+              {canExecuteLive
+                ? `Executar REAL via API (${formatMoney(capitalUsdt, currency, usdToBrl, { decimals: 0 })})`
+                : 'Executar REAL via API (conecte as 2 chaves)'}
             </span>
           </button>
-          <div className="text-[11px] text-center text-[#6E6E85]">
-            Execução simulada em tempo real usando profundidade do book. Chaves privadas ficam apenas no .env do servidor.
-          </div>
+
+          <button
+            type="button"
+            onClick={() => onExecute(hydratedOpp, capitalUsdt, 'paper')}
+            className="w-full py-2.5 px-4 rounded-xl text-xs font-semibold inline-flex items-center justify-center gap-2 bg-[#161622] hover:bg-[#222234] border border-[#2C2C42] text-[#E4E4EE] transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" />
+            <span>
+              Simular operação (Paper Trade) · {formatMoney(audit.netProfitUsdt, currency, usdToBrl, { signed: true })}
+            </span>
+          </button>
         </div>
       </aside>
     </div>
